@@ -1,8 +1,12 @@
 const API = "https://api.alquran.cloud/v1";
 const AUDIO_BASE = "https://cdn.mp3quran.net/audio/mahmoud-husary/r1/";
+const LOCAL_AUDIO_DIR = "./audio/";
 const audio = document.getElementById("audio");
 const list = document.getElementById("surahList");
 const statusEl = document.getElementById("status");
+const searchInput = document.getElementById("search");
+const searchResultsEl = document.getElementById("searchResults");
+const readingSection = document.getElementById("readingSection");
 const langDropdown = document.getElementById("langDropdown");
 const langTrigger = document.getElementById("langTrigger");
 const langMenu = document.getElementById("langMenu");
@@ -19,11 +23,37 @@ let verseMode = false;
 let versesLoaded = false;
 let currentBlobUrl = null;
 let savedSurahs = new Set();
+let readingPositions = loadReadingPositions();
 
 const pad = n => String(n).padStart(3, "0");
-function audioUrl(n) { return AUDIO_BASE + pad(n) + ".mp3"; }
+function remoteAudioUrl(n) { return AUDIO_BASE + pad(n) + ".mp3"; }
+function localAudioUrl(n) { return LOCAL_AUDIO_DIR + pad(n) + ".mp3"; }
 function setStatus(msg) { statusEl.textContent = msg; }
 function surahLabel(n) { return getSurahName(n, lang, true); }
+
+function loadReadingPositions() {
+  try {
+    const raw = localStorage.getItem("husary-last-ayahs");
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveReadingPosition(surahNum, ayahNum) {
+  const n = Number(ayahNum);
+  if (!Number.isInteger(n) || n < 1) return;
+  readingPositions[String(surahNum)] = n;
+  try {
+    localStorage.setItem("husary-last-ayahs", JSON.stringify(readingPositions));
+  } catch (e) {}
+}
+
+function getLastReadAyah(surahNum) {
+  const saved = Number(readingPositions[String(surahNum)]);
+  return Number.isInteger(saved) && saved >= 1 ? saved : 1;
+}
 
 function renderLangSelector() {
   const activeObj = LANG_OPTIONS.find(o => o.code === lang) || LANG_OPTIONS[0];
@@ -79,37 +109,59 @@ function applyLanguageUI() {
     el.textContent = t(lang, key);
   });
 
-  document.getElementById("search").placeholder = t(lang, "searchPlaceholder");
+  searchInput.placeholder = t(lang, "searchPlaceholder");
   document.getElementById("currentName").textContent = surahLabel(selected);
   document.getElementById("readTitle").textContent = t(lang, "surahPrefix") + surahLabel(selected);
-  render(document.getElementById("search").value);
+  render(searchInput.value);
+}
+
+function getMatchingSurahs(filter = "") {
+  const q = filter.trim().toLowerCase();
+  if (!q) return surahs;
+  return surahs.filter(s =>
+    s.ar.includes(filter.trim()) ||
+    s.en.toLowerCase().includes(q) ||
+    s.bg.toLowerCase().includes(q) ||
+    s.kmr.toLowerCase().includes(q) ||
+    String(s.number).includes(q)
+  );
+}
+
+function renderSearchQuickResults(filter = "") {
+  const trimmed = filter.trim();
+  searchResultsEl.innerHTML = "";
+  if (!trimmed) return;
+
+  const matches = getMatchingSurahs(trimmed).slice(0, 8);
+  matches.forEach(s => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "search-hit" + (s.number === selected ? " active" : "");
+    const displayName = s[lang] || s.ar;
+    const savedAyah = getLastReadAyah(s.number);
+    btn.innerHTML = `<span class="search-hit-num">${s.number}</span><span>${displayName}</span>${savedAyah > 1 ? `<span>· ${savedAyah}</span>` : ""}`;
+    btn.onclick = () => selectSurahFromSearch(s.number);
+    searchResultsEl.appendChild(btn);
+  });
 }
 
 function render(filter = "") {
-  const q = filter.trim().toLowerCase();
+  const matches = getMatchingSurahs(filter);
   list.innerHTML = "";
-  surahs
-    .filter(s =>
-      !q ||
-      s.ar.includes(filter.trim()) ||
-      s.en.toLowerCase().includes(q) ||
-      s.bg.toLowerCase().includes(q) ||
-      s.kmr.toLowerCase().includes(q) ||
-      String(s.number).includes(q)
-    )
-    .forEach(s => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "surah" + (s.number === selected ? " active" : "");
-      const place = (s.number === 1 || s.number === 9 || s.number >= 87)
-        ? t(lang, "meccan")
-        : t(lang, "medinan");
-      const displayName = s[lang] || s.ar;
-      const badge = savedSurahs.has(s.number) ? t(lang, "downloadedTag") : "";
-      b.innerHTML = `<span class="num">${s.number}</span><span>${displayName}<br><small>${place}</small></span><span class="downloaded" id="d${s.number}">${badge}</span>`;
-      b.onclick = () => choose(s.number);
-      list.appendChild(b);
-    });
+  matches.forEach(s => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "surah" + (s.number === selected ? " active" : "");
+    const place = (s.number === 1 || s.number === 9 || s.number >= 87)
+      ? t(lang, "meccan")
+      : t(lang, "medinan");
+    const displayName = s[lang] || s.ar;
+    const badge = savedSurahs.has(s.number) ? t(lang, "downloadedTag") : "";
+    b.innerHTML = `<span class="num">${s.number}</span><span>${displayName}<br><small>${place}</small></span><span class="downloaded" id="d${s.number}">${badge}</span>`;
+    b.onclick = () => choose(s.number, { restoreSavedAyah: true });
+    list.appendChild(b);
+  });
+  renderSearchQuickResults(filter);
 }
 
 function openDb() {
@@ -125,6 +177,17 @@ function openDb() {
   });
 }
 
+async function hasLocalAudioFile(n) {
+  try {
+    const res = await fetch(localAudioUrl(n), { method: "HEAD" });
+    if (!res.ok) return false;
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    return ct.includes("audio") || ct.includes("mpeg") || ct.includes("octet-stream") || (!ct.includes("text/html") && Number(res.headers.get("content-length") || 0) > 1000);
+  } catch (e) {
+    return false;
+  }
+}
+
 async function refreshSavedSurahs() {
   try {
     const db = await openDb();
@@ -134,12 +197,16 @@ async function refreshSavedSurahs() {
       r.onsuccess = () => resolve(r.result || []);
       r.onerror = () => reject(r.error);
     });
-    savedSurahs = new Set(
-      keys
-        .filter(k => typeof k === "string" && k.startsWith("husary-surah-"))
-        .map(k => Number(k.replace("husary-surah-", "")))
-    );
-    render(document.getElementById("search").value);
+    const dbNums = keys
+      .filter(k => typeof k === "string" && k.startsWith("husary-surah-"))
+      .map(k => Number(k.replace("husary-surah-", "")));
+    savedSurahs = new Set(dbNums);
+
+    const checks = Array.from(new Set([selected, 1])).map(async n => {
+      if (await hasLocalAudioFile(n)) savedSurahs.add(n);
+    });
+    await Promise.all(checks);
+    render(searchInput.value);
   } catch (e) {}
 }
 
@@ -157,32 +224,68 @@ async function getSavedAudio(n) {
   }
 }
 
-async function choose(n) {
+async function resolveAudioSource(n) {
+  const saved = await getSavedAudio(n);
+  if (saved) {
+    currentBlobUrl = URL.createObjectURL(saved);
+    return { src: currentBlobUrl, sourceType: "db" };
+  }
+  if (await hasLocalAudioFile(n)) {
+    savedSurahs.add(n);
+    return { src: localAudioUrl(n), sourceType: "local-file" };
+  }
+  return { src: remoteAudioUrl(n), sourceType: "remote" };
+}
+
+function highlightSavedAyah(n, shouldScroll = false) {
+  const targetAyah = Math.max(1, Number(n) || 1);
+  currentAyah = targetAyah;
+  document.getElementById("ayahNumber").value = targetAyah;
+  document.querySelectorAll(".ayah.current").forEach(el => el.classList.remove("current"));
+  const el = document.getElementById("ayah-" + targetAyah);
+  if (el) {
+    el.classList.add("current");
+    if (shouldScroll) {
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }
+}
+
+async function choose(n, options = {}) {
+  const { restoreSavedAyah = false, scrollToReading = false } = options;
   selected = n;
   verseMode = false;
   audio.pause();
   const label = surahLabel(n);
+  const targetAyah = restoreSavedAyah ? getLastReadAyah(n) : 1;
+
   document.getElementById("currentName").textContent = label;
   document.getElementById("readTitle").textContent = t(lang, "surahPrefix") + label;
-  document.getElementById("ayahNumber").value = 1;
+  document.getElementById("ayahNumber").value = targetAyah;
+
   if (currentBlobUrl) {
     URL.revokeObjectURL(currentBlobUrl);
     currentBlobUrl = null;
   }
-  const saved = await getSavedAudio(n);
-  if (saved) {
-    currentBlobUrl = URL.createObjectURL(saved);
-    audio.src = currentBlobUrl;
-  } else {
-    audio.src = audioUrl(n);
-  }
+  const resolved = await resolveAudioSource(n);
+  audio.dataset.sourceType = resolved.sourceType;
+  audio.src = resolved.src;
   audio.load();
-  render(document.getElementById("search").value);
+  render(searchInput.value);
   setStatus(t(lang, "preparingSurah", label));
-  await Promise.all([loadText(n), loadTimings(n)]);
+
+  if (scrollToReading && readingSection) {
+    readingSection.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  await Promise.all([loadText(n, targetAyah, scrollToReading), loadTimings(n)]);
 }
 
-async function loadText(n) {
+async function selectSurahFromSearch(n) {
+  await choose(n, { restoreSavedAyah: true, scrollToReading: true });
+}
+
+async function loadText(n, focusAyah = 1, shouldScroll = false) {
   const box = document.getElementById("verses");
   versesLoaded = false;
   box.textContent = t(lang, "loadingVerses");
@@ -200,8 +303,22 @@ async function loadText(n) {
     verseCount = verses.length;
     versesLoaded = true;
     box.innerHTML = verses
-      .map(a => `<span class="ayah" id="ayah-${a.numberInSurah}">${a.text} <span class="ayahnum">۞ ${a.numberInSurah}</span> </span>`)
+      .map(a => `<span class="ayah" id="ayah-${a.numberInSurah}" data-ayah="${a.numberInSurah}">${a.text} <span class="ayahnum">۞ ${a.numberInSurah}</span> </span>`)
       .join("");
+
+    box.querySelectorAll(".ayah").forEach(ayahEl => {
+      ayahEl.addEventListener("click", () => {
+        const ayahNum = Number(ayahEl.getAttribute("data-ayah"));
+        if (ayahNum >= 1) {
+          saveReadingPosition(selected, ayahNum);
+          highlightSavedAyah(ayahNum, false);
+        }
+      });
+    });
+
+    const clampedAyah = Math.min(Math.max(1, Number(focusAyah) || 1), verseCount);
+    saveReadingPosition(n, clampedAyah);
+    highlightSavedAyah(clampedAyah, shouldScroll);
   } catch (e) {
     box.textContent = t(lang, "versesError");
     setStatus(t(lang, "textLoadFailedStatus"));
@@ -240,14 +357,8 @@ async function loadTimings(n) {
 }
 
 function markAyah(n) {
-  document.querySelectorAll(".ayah.current").forEach(el => el.classList.remove("current"));
-  const el = document.getElementById("ayah-" + n);
-  if (el) {
-    el.classList.add("current");
-    el.scrollIntoView({ block: "center", behavior: "smooth" });
-  }
-  currentAyah = n;
-  document.getElementById("ayahNumber").value = n;
+  saveReadingPosition(selected, n);
+  highlightSavedAyah(n, true);
 }
 
 async function startFromAyah() {
@@ -256,7 +367,9 @@ async function startFromAyah() {
     setStatus(t(lang, "invalidAyah"));
     return;
   }
+  saveReadingPosition(selected, n);
   if (!ayahTimings.length) {
+    highlightSavedAyah(n, true);
     setStatus(t(lang, "noTimingsForAyah"));
     return;
   }
@@ -265,7 +378,10 @@ async function startFromAyah() {
     setStatus(t(lang, "ayahTimingMissing"));
     return;
   }
-  if (!audio.src) audio.src = audioUrl(selected);
+  if (!audio.src) {
+    const resolved = await resolveAudioSource(selected);
+    audio.src = resolved.src;
+  }
   verseMode = true;
   markAyah(n);
   audio.currentTime = timing[1] / 1000;
@@ -283,9 +399,12 @@ document.getElementById("pauseBtn").onclick = () => {
   verseMode = false;
   setStatus(t(lang, "paused"));
 };
-document.getElementById("playBtn").onclick = () => {
+document.getElementById("playBtn").onclick = async () => {
   verseMode = false;
-  if (!audio.src) audio.src = audioUrl(selected);
+  if (!audio.src) {
+    const resolved = await resolveAudioSource(selected);
+    audio.src = resolved.src;
+  }
   audio.currentTime = 0;
   audio.play().catch(() => setStatus(t(lang, "playError")));
 };
@@ -294,7 +413,8 @@ document.getElementById("downloadBtn").onclick = async () => {
   const key = "husary-surah-" + n;
   setStatus(t(lang, "downloadingSurah"));
   try {
-    const response = await fetch(audioUrl(n));
+    const fetchTarget = (await hasLocalAudioFile(n)) ? localAudioUrl(n) : remoteAudioUrl(n);
+    const response = await fetch(fetchTarget);
     if (!response.ok) throw Error();
     const blob = await response.blob();
     const db = await openDb();
@@ -310,11 +430,19 @@ document.getElementById("downloadBtn").onclick = async () => {
     audio.load();
     savedSurahs.add(n);
     setStatus(t(lang, "downloadedSuccess", surahLabel(n)));
-    render(document.getElementById("search").value);
+    render(searchInput.value);
   } catch (e) {
     setStatus(t(lang, "downloadFailed"));
   }
 };
+
+audio.addEventListener("error", async () => {
+  if (audio.dataset.sourceType === "local-file") {
+    audio.dataset.sourceType = "remote";
+    audio.src = remoteAudioUrl(selected);
+    audio.load();
+  }
+});
 
 audio.addEventListener("timeupdate", () => {
   document.getElementById("progressBar").style.width = (audio.duration ? audio.currentTime / audio.duration * 100 : 0) + "%";
@@ -330,7 +458,16 @@ audio.addEventListener("ended", () => {
   setStatus(t(lang, "surahEnded", surahLabel(selected)));
 });
 
-document.getElementById("search").addEventListener("input", e => render(e.target.value));
+searchInput.addEventListener("input", e => render(e.target.value));
+searchInput.addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    const matches = getMatchingSurahs(searchInput.value);
+    if (matches.length > 0) {
+      e.preventDefault();
+      selectSurahFromSearch(matches[0].number);
+    }
+  }
+});
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
@@ -338,4 +475,4 @@ if ("serviceWorker" in navigator) {
 
 applyLanguageUI();
 refreshSavedSurahs();
-choose(1);
+choose(1, { restoreSavedAyah: true, scrollToReading: false });
